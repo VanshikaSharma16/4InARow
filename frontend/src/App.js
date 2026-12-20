@@ -1,376 +1,239 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
+import Board from "./Board";
 import Leaderboard from "./Leaderboard";
+import Lobby from "./Lobby";
+import { GameConnection } from "./connection";
+import { COLS, initialState, reducer, resultText, statusText } from "./gameState";
+import "./App.css";
 
-const WS_URL = "wss://connect4-backend-a4kq.onrender.com/ws";
+// useNow re-renders every quarter second while active, for countdowns.
+function useNow(active) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(id);
+  }, [active]);
+  return now;
+}
 
-const emptyBoard = () =>
-  Array.from({ length: 6 }, () => Array(7).fill(0));
+const secondsUntil = (time, now) => Math.max(0, Math.ceil((time - now) / 1000));
 
-function App() {
-  const [socket, setSocket] = useState(null);
-  const [board, setBoard] = useState(emptyBoard());
-  const [turn, setTurn] = useState(null);
-  const [gameOver, setGameOver] = useState(false);
-  const [winner, setWinner] = useState(null);
-  const [username, setUsername] = useState("");
-  const [opponent, setOpponent] = useState("");
-  const [gameId, setGameId] = useState("");
-  const [status, setStatus] = useState(""); // waiting, playing, game_over
-  const [isConnected, setIsConnected] = useState(false);
-  const [showUsernameInput, setShowUsernameInput] = useState(true);
-  const [player1, setPlayer1] = useState("");
-  const [player2, setPlayer2] = useState("");
-  const gameOverRef = useRef(false); // Use ref to track game over state for onclose handler
-  const [leaderboardRefresh, setLeaderboardRefresh] = useState(0); // Trigger leaderboard refresh
-
-  const connectWebSocket = (user, gameIdParam = "") => {
-    // Reset game state when starting new connection (unless reconnecting to existing game)
-    if (!gameIdParam) {
-      // New game - reset everything
-      setBoard(emptyBoard());
-      setTurn(null);
-      setGameOver(false);
-      setWinner(null);
-      setOpponent("");
-      setGameId("");
-      setPlayer1("");
-      setPlayer2("");
-    }
-    gameOverRef.current = false;
-    if (socket) {
-      socket.close();
-    }
-
-    let wsUrl = `${WS_URL}?username=${encodeURIComponent(user)}`;
-    if (gameIdParam) {
-      wsUrl += `&gameId=${encodeURIComponent(gameIdParam)}`;
-    }
-
-    const ws = new WebSocket(wsUrl);
-
-    ws.onopen = () => {
-      console.log("Connected to server");
-      setIsConnected(true);
-      setStatus("connecting");
-    };
-
-    ws.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-
-      if (data.type === "waiting") {
-        setStatus("waiting");
-        setShowUsernameInput(false);
-        // Reset board when waiting for opponent (new game)
-        setBoard(emptyBoard());
-        setTurn(null);
-        setGameOver(false);
-        setWinner(null);
-      }
-
-      if (data.type === "game_started") {
-        setStatus("playing");
-        setOpponent(data.opponent);
-        setShowUsernameInput(false);
-      }
-
-      if (data.type === "reconnected") {
-        setStatus("playing");
-        setGameId(data.gameId);
-        if (data.opponent) setOpponent(data.opponent);
-        setShowUsernameInput(false);
-      }
-
-      if (data.type === "state") {
-        setBoard(data.board);
-        setTurn(data.turn);
-        setGameId(data.gameId || gameId);
-        if (data.player1) setPlayer1(data.player1);
-        if (data.player2) setPlayer2(data.player2);
-        // Update opponent if not set yet
-        if (data.player1 && data.player2 && !opponent) {
-          const opp = username === data.player1 ? data.player2 : data.player1;
-          setOpponent(opp);
-        }
-        if (data.gameOver) {
-          setGameOver(true);
-          gameOverRef.current = true; // Update ref
-          setStatus("game_over");
-          if (data.winner === 0) {
-            setWinner("draw");
-          } else {
-            setWinner(data.winner);
-          }
-          // Trigger leaderboard refresh when game ends
-          setLeaderboardRefresh(prev => prev + 1);
-        }
-      }
-
-      if (data.type === "game_over") {
-        setGameOver(true);
-        gameOverRef.current = true; // Update ref
-        setStatus("game_over");
-        if (data.winner === 0 || data.result === "draw") {
-          setWinner("draw");
-        } else {
-          setWinner(data.winner);
-        }
-        // Trigger leaderboard refresh when game ends
-        setLeaderboardRefresh(prev => prev + 1);
-      }
-
-      if (data.type === "error") {
-        alert(data.error);
-      }
-    };
-
-    ws.onerror = (error) => {
-      console.error("WebSocket error:", error);
-      setIsConnected(false);
-    };
-
-    ws.onclose = () => {
-      console.log("Disconnected from server");
-      setIsConnected(false);
-      // Only set disconnected status if game is not over
-      // Use ref to check current state (avoids stale closure issue)
-      if (!gameOverRef.current) {
-        setStatus(prevStatus => {
-          // Don't override game_over status
-          if (prevStatus !== "game_over") {
-            return "disconnected";
-          }
-          return prevStatus;
-        });
-      }
-    };
-
-    setSocket(ws);
-  };
-
-  const handleStartGame = () => {
-    if (!username.trim()) {
-      alert("Please enter a username");
-      return;
-    }
-    connectWebSocket(username.trim());
-  };
-
-  const handleReconnect = () => {
-    if (!username.trim() || !gameId.trim()) {
-      alert("Please enter username and game ID");
-      return;
-    }
-    connectWebSocket(username.trim(), gameId.trim());
-  };
-
-  function handleMove(column) {
-    if (!socket || gameOver || status !== "playing") return;
-    if (turn === null) return;
-
-    // Check if it's player's turn - determine player number from player1/player2
-    let playerNum = 0;
-    if (username === player1) {
-      playerNum = 1;
-    } else if (username === player2) {
-      playerNum = 2;
-    } else {
-      // Fallback: if player1/player2 not set yet, use old logic
-      playerNum = username === opponent ? 2 : 1;
-    }
-    
-    if (turn !== playerNum) {
-      alert("Not your turn!");
-      return;
-    }
-
-    socket.send(
-      JSON.stringify({
-        type: "move",
-        column,
-      })
-    );
+export default function App() {
+  const [state, dispatch] = useReducer(reducer, initialState);
+  const connRef = useRef(null);
+  if (connRef.current === null) {
+    connRef.current = new GameConnection(dispatch);
   }
+  const conn = connRef.current;
+  const [confirmLeave, setConfirmLeave] = useState(false);
 
-  function resetGame() {
-    setBoard(emptyBoard());
-    setTurn(null);
-    setGameOver(false);
-    gameOverRef.current = false; // Reset ref
-    setWinner(null);
-    setOpponent("");
-    setGameId("");
-    setStatus("");
-    setShowUsernameInput(true);
-    setPlayer1("");
-    setPlayer2("");
-    if (socket) {
-      socket.close();
-    }
-    setSocket(null);
-  }
+  // Resume a game this tab was playing before a reload.
+  useEffect(() => {
+    conn.resume();
+    return () => conn.close();
+  }, [conn]);
 
-  const getStatusMessage = () => {
-    if (status === "waiting") {
-      return "Waiting for opponent... Bot will join in 10 seconds if no player found.";
-    }
-    if (status === "connecting") {
-      return "Connecting...";
-    }
-    if (status === "playing") {
-      // Determine player number from player1/player2
-      let playerNum = 0;
-      if (username === player1) {
-        playerNum = 1;
-      } else if (username === player2) {
-        playerNum = 2;
-      } else {
-        // Fallback
-        playerNum = username === opponent ? 2 : 1;
+  // Toasts disappear on their own.
+  useEffect(() => {
+    if (!state.toast) return undefined;
+    const id = state.toast.id;
+    const timer = setTimeout(() => dispatch({ type: "clear_toast", id }), 3500);
+    return () => clearTimeout(timer);
+  }, [state.toast]);
+
+  const playing = state.status === "playing";
+  const canPlay = playing && state.turn === state.you;
+
+  // Keys 1 to 7 drop a disc in that column.
+  useEffect(() => {
+    if (!canPlay) return undefined;
+    const onKey = (e) => {
+      if (e.target instanceof HTMLInputElement) return;
+      const col = Number(e.key) - 1;
+      if (Number.isInteger(col) && col >= 0 && col < COLS && state.board[0][col] === 0) {
+        conn.move(col);
       }
-      
-      if (gameOver) {
-        if (winner === "draw") {
-          return "Game Over - It's a Draw!";
-        }
-        const winnerName = winner === 1 ? player1 : player2;
-        const isYou = (winner === playerNum);
-        return `Game Over - ${winnerName}${isYou ? " (You)" : ""} wins!`;
-      }
-      
-      const currentPlayerName = turn === 1 ? player1 : player2;
-      const isYourTurn = (turn === playerNum);
-      return `Turn: ${currentPlayerName}${isYourTurn ? " (You)" : ""}`;
-    }
-    if (status === "game_over") {
-      if (winner === "draw") {
-        return "Game Over - It's a Draw!";
-      }
-      return `Game Over - Player ${winner} wins!`;
-    }
-    if (status === "disconnected") {
-      return "Disconnected. You can reconnect within 30 seconds using your game ID.";
-    }
-    return "";
-  };
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canPlay, conn, state.board]);
+
+  useEffect(() => {
+    if (!playing) setConfirmLeave(false);
+  }, [playing]);
+
+  const now = useNow(state.status === "waiting" || state.opponentAwayUntil !== null);
+  const inGame = ["playing", "reconnecting", "over"].includes(state.status) && state.you !== 0;
+  const opponent = state.you === 1 ? state.player2 : state.player1;
+
+  const playAgain = () => conn.start(state.username, state.vsBot ? "bot" : "online");
 
   return (
-    <div style={{ padding: 20, maxWidth: 800, margin: "0 auto" }}>
-      <h1>4 in a Row - Connect Four</h1>
-
-      {showUsernameInput && (
-        <div style={{ marginBottom: 20, padding: 15, border: "1px solid #ccc", borderRadius: 5 }}>
-          <h3>Enter Username</h3>
-          <input
-            type="text"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            placeholder="Enter your username"
-            style={{ padding: 8, marginRight: 10, width: 200 }}
-            onKeyPress={(e) => e.key === "Enter" && handleStartGame()}
-          />
-          <button onClick={handleStartGame} style={{ padding: 8, marginRight: 10 }}>
-            Start New Game
-          </button>
-          <div style={{ marginTop: 10 }}>
-            <h4>Reconnect to existing game:</h4>
-            <input
-              type="text"
-              value={gameId}
-              onChange={(e) => setGameId(e.target.value)}
-              placeholder="Enter game ID"
-              style={{ padding: 8, marginRight: 10, width: 200 }}
-            />
-            <button onClick={handleReconnect} style={{ padding: 8 }}>
-              Reconnect
-            </button>
-          </div>
+    <div className="app">
+      <header className="site-header">
+        <div className="logo" aria-hidden="true">
+          <span className="disc p1" />
+          <span className="disc p2" />
+          <span className="disc p1" />
+          <span className="disc p2" />
         </div>
-      )}
+        <div>
+          <h1>4 in a Row</h1>
+          <p className="tagline">Real-time Connect Four. Play a friend online or take on the bot.</p>
+        </div>
+      </header>
 
-      {status && (
-        <div style={{ marginBottom: 15, padding: 10, background: "#f0f0f0", borderRadius: 5 }}>
-          <strong>Status:</strong> {getStatusMessage()}
-          {gameId && (
-            <div style={{ marginTop: 5, fontSize: 12, color: "#666" }}>
-              Game ID: {gameId} (Save this to reconnect)
-            </div>
+      <main className="layout">
+        <div className="play-area">
+          {state.status === "idle" && (
+            <Lobby
+              initialName={state.username}
+              error={state.lobbyError}
+              onStart={(name, mode) => conn.start(name, mode)}
+            />
+          )}
+
+          {(state.status === "connecting" || (state.status === "reconnecting" && !inGame)) && (
+            <section className="card center" aria-live="polite">
+              <div className="spinner" aria-hidden="true" />
+              <h2>{state.status === "connecting" ? "Connecting…" : "Reconnecting…"}</h2>
+              {state.slowServer && (
+                <p className="muted">
+                  Waking up the server. It sleeps when nobody is playing, so the first game can
+                  take up to a minute to start.
+                </p>
+              )}
+            </section>
+          )}
+
+          {state.status === "waiting" && (
+            <section className="card center" aria-live="polite">
+              <div className="spinner" aria-hidden="true" />
+              <h2>Looking for an opponent…</h2>
+              <p className="muted">
+                {secondsUntil(state.botAt, now) > 0
+                  ? `The bot joins in ${secondsUntil(state.botAt, now)}s if nobody else does.`
+                  : "The bot is joining…"}
+              </p>
+              <button type="button" className="btn" onClick={() => conn.cancel()}>
+                Cancel
+              </button>
+            </section>
+          )}
+
+          {inGame && (
+            <section className="card game" aria-label="Game">
+              <div className="players">
+                {[1, 2].map((p) => {
+                  const name = p === 1 ? state.player1 : state.player2;
+                  const active = state.status === "playing" && state.turn === p;
+                  return (
+                    <div key={p} className={`player ${active ? "active" : ""}`}>
+                      <span className={`disc p${p} small`} aria-hidden="true" />
+                      <span className="player-name">{name}</span>
+                      {p === state.you && <span className="badge">You</span>}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <p className={`status-line ${canPlay ? "your-turn" : ""}`} aria-live="polite">
+                {statusText(state)}
+              </p>
+
+              {state.status === "reconnecting" && (
+                <p className="banner warn" role="status">
+                  Connection lost. Reconnecting…
+                </p>
+              )}
+              {state.opponentAway && state.status === "playing" && (
+                <p className="banner warn" role="status">
+                  {opponent} lost connection.
+                  {state.opponentAwayUntil !== null &&
+                    ` You win if they're not back in ${secondsUntil(state.opponentAwayUntil, now)}s.`}
+                </p>
+              )}
+
+              <Board
+                board={state.board}
+                winLine={state.winLine}
+                lastMove={state.lastMove}
+                canPlay={canPlay}
+                you={state.you}
+                onDrop={(col) => conn.move(col)}
+              />
+
+              {state.status === "over" && <ResultBanner state={state} onPlayAgain={playAgain} onLobby={() => dispatch({ type: "lobby" })} />}
+
+              {playing && (
+                <div className="game-actions">
+                  <span className="hint">Tip: press 1–7 to drop a disc.</span>
+                  {confirmLeave ? (
+                    <span className="confirm">
+                      Give up this game?
+                      <button type="button" className="btn danger small" onClick={() => conn.forfeit()}>
+                        Yes, resign
+                      </button>
+                      <button type="button" className="btn small" onClick={() => setConfirmLeave(false)}>
+                        Keep playing
+                      </button>
+                    </span>
+                  ) : (
+                    <button type="button" className="link-btn" onClick={() => setConfirmLeave(true)}>
+                      Resign
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
           )}
         </div>
-      )}
 
-      {opponent && (
-        <div style={{ marginBottom: 10 }}>
-          <strong>Opponent:</strong> {opponent}
-        </div>
-      )}
+        <aside className="side">
+          <Leaderboard refreshKey={state.leaderboardVersion} highlight={state.username} />
+          <section className="card how">
+            <h2>How it works</h2>
+            <ul>
+              <li>Take turns dropping discs into the columns.</li>
+              <li>First to line up four, in any direction, wins.</li>
+              <li>Lost connection? You have 30 seconds to come back before the game is forfeited.</li>
+            </ul>
+          </section>
+        </aside>
+      </main>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 5, marginBottom: 20, alignItems: "center" }}>
-        {/* Column headers - clickable to drop discs */}
-        <div style={{ display: "flex", gap: 5, marginBottom: 5 }}>
-          {Array.from({ length: 7 }).map((_, c) => (
-            <div
-              key={`header-${c}`}
-              onClick={() => handleMove(c)}
-              style={{
-                width: 50,
-                height: 30,
-                background: "#ddd",
-                border: "2px solid #333",
-                borderRadius: 5,
-                cursor: gameOver || status !== "playing" ? "not-allowed" : "pointer",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontSize: 12,
-                fontWeight: "bold",
-              }}
-            >
-              ↓
-            </div>
-          ))}
-        </div>
-        {/* Game board */}
-        {board.map((row, r) => (
-          <div key={r} style={{ display: "flex", gap: 5 }}>
-            {row.map((cell, c) => (
-              <div
-                key={`${r}-${c}`}
-                style={{
-                  width: 50,
-                  height: 50,
-                  borderRadius: "50%",
-                  background:
-                    cell === 1 ? "red" : cell === 2 ? "yellow" : "#eee",
-                  border: "2px solid #333",
-                  opacity: cell === 0 ? 0.3 : 1,
-                }}
-              />
-            ))}
-          </div>
-        ))}
-      </div>
-
-      {gameOver && (
-        <button onClick={resetGame} style={{ padding: 10, fontSize: 16, marginBottom: 20 }}>
-          New Game
-        </button>
-      )}
-
-      <hr />
-      <Leaderboard refreshTrigger={leaderboardRefresh} />
-      
-      <footer style={{ 
-        marginTop: 40, 
-        padding: 20, 
-        textAlign: "center", 
-        color: "#666", 
-        fontSize: 14,
-        borderTop: "1px solid #eee"
-      }}>
-        <p>Developed by <strong>Vanshika Sharma</strong></p>
+      <footer className="site-footer">
+        Built by <strong>Vanshika Sharma</strong> with Go, WebSockets and React ·{" "}
+        <a href="https://github.com/VanshikaSharma16/4InARow">Source on GitHub</a>
       </footer>
+
+      {state.toast && (
+        <div className="toast" role="status" key={state.toast.id}>
+          {state.toast.text}
+        </div>
+      )}
     </div>
   );
 }
 
-export default App;
+function ResultBanner({ state, onPlayAgain, onLobby }) {
+  const { title, detail, outcome } = resultText(state);
+  return (
+    <div className={`result ${outcome}`} role="status">
+      <div>
+        <p className="result-title">{title}</p>
+        <p className="result-detail">{detail}</p>
+      </div>
+      <div className="result-actions">
+        <button type="button" className="btn primary" onClick={onPlayAgain}>
+          {state.vsBot ? "Play the bot again" : "Find a new opponent"}
+        </button>
+        <button type="button" className="btn" onClick={onLobby}>
+          Back to lobby
+        </button>
+      </div>
+    </div>
+  );
+}

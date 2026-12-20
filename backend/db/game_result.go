@@ -4,27 +4,31 @@ import (
 	"context"
 	"time"
 
+	"connect4/game"
+
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-func SaveGameResult(player1, player2 string, winner int) error {
+// SaveGameResult stores a finished game, including draws and forfeits.
+// It does nothing when MongoDB isn't connected.
+func SaveGameResult(g game.Game) error {
 	if Client == nil {
-		// MongoDB not connected, silently skip saving
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	collection := Client.Database("connect4").Collection("games")
-
-	// Only save if there's a winner (not a draw or forfeit)
-	// For draws, winner is 0, we still save but mark it differently
-	doc := bson.M{
-		"player1":   player1,
-		"player2":   player2,
-		"winner":    winner,
-		"isDraw":    winner == 0,
-		"createdAt": time.Now(),
-	}
-
-	_, err := collection.InsertOne(context.Background(), doc)
+	_, err := games().InsertOne(ctx, bson.M{
+		"gameId":     g.ID,
+		"player1":    g.Player1,
+		"player2":    g.Player2,
+		"winner":     g.Winner,
+		"winnerName": g.WinnerName(),
+		"reason":     g.Reason,
+		"isDraw":     g.Reason == game.ReasonDraw,
+		"vsBot":      g.VsBot(),
+		"moves":      g.Moves,
+		"createdAt":  time.Now(),
+	})
 	return err
 }
